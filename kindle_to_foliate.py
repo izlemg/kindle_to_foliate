@@ -5,6 +5,8 @@ import json
 import re
 import argparse
 import os
+import shutil
+import subprocess
 import warnings
 from datetime import datetime, timezone
 
@@ -49,7 +51,7 @@ def normalize(text: str) -> str:
     # - between punctuation/spaces: ", 4 a" → ", a"
     # - before closing parens/brackets: "GPAI6)" → "GPAI)"
     # - at start/end of text (captured highlights often include footnotes)
-    text = re.sub(r"(?<=\w)\d{1,3}(?=[\s,.);\]])", "", text)
+    text = re.sub(r"(?<=[\w\"'])\d{1,3}(?=[\s,.);\]])", "", text)
     text = re.sub(r"(?<=[\s,.])\d{1,3}(?=[\s,.);\]])", "", text)
     text = re.sub(r"^\d{1,3}\s+", "", text)  # Leading footnote number
     text = re.sub(r"\s+\d{1,3}$", "", text)  # Trailing footnote number
@@ -96,6 +98,75 @@ def extract_highlights(annotation_file):
         highlights.append({"text": raw_text, "color": color})
 
     # Deduplicate by highlight text, keep first color encountered
+    unique = {}
+    for h in highlights:
+        unique.setdefault(h["text"], h)
+
+    print("Highlights extracted:", len(unique))
+    return list(unique.values())
+
+
+def _pdf_to_text(pdf_file):
+    """Extract text from a PDF, pages separated by form feed."""
+    if shutil.which("pdftotext"):
+        res = subprocess.run(
+            ["pdftotext", pdf_file, "-"], capture_output=True, check=True
+        )
+        return res.stdout.decode("utf-8", errors="replace")
+    from pypdf import PdfReader
+    return "\f".join((p.extract_text() or "") for p in PdfReader(pdf_file).pages)
+
+
+PDF_HEADER_RE = re.compile(r"^(?:Page|Location|Sayfa|Konum)\s+\S+\s*\|\s*(.+?)\s*$", re.IGNORECASE)
+PDF_DATE_RE = re.compile(r"^\S+\s+\d{1,2},\s+\d{4}$")
+
+
+def extract_highlights_pdf(pdf_file):
+    """Parse a Kindle annotations PDF export into normalized highlight entries."""
+    pages = _pdf_to_text(pdf_file).split("\f")
+    lines = []
+    for page in pages:
+        page_lines = page.rstrip().split("\n")
+        # Drop the page-number footer
+        if page_lines and re.fullmatch(r"\d{1,4}", page_lines[-1].strip()):
+            page_lines.pop()
+        lines.extend(page_lines)
+
+    highlights = []
+    current = None  # (color, [lines])
+
+    def flush():
+        if current:
+            text = " ".join(current[1])
+            # Kindle sometimes breaks a line right after an apostrophe: "wouldn’" / "t"
+            text = re.sub(r"(?<=\w[\u2019'])\s+(?=(?:t|s|ll|re|ve|d|m)\b)", "", text)
+            text = normalize(text)
+            if len(text) >= 5:
+                highlights.append({"text": text, "color": current[0]})
+
+    for line in lines:
+        line = line.strip()
+        m = PDF_HEADER_RE.match(line)
+        if m:
+            flush()
+            kind = m.group(1)
+            cm = re.match(r"Highlight\s*\((\w+)\)", kind, re.IGNORECASE)
+            if cm:
+                color = cm.group(1).lower()
+                current = (color if color in CSS_COLOR else "yellow", [])
+            else:
+                current = None  # notes, bookmarks, etc.
+            continue
+        if current is None:
+            continue
+        if PDF_DATE_RE.match(line):
+            flush()
+            current = None
+            continue
+        if line:
+            current[1].append(line)
+    flush()
+
     unique = {}
     for h in highlights:
         unique.setdefault(h["text"], h)
@@ -442,42 +513,45 @@ def _wrap_element_contents_with_mark(element, color_code):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Convert Kindle highlights to Foliate-compatible annotations",
+        description="Insert Kindle highlights (PDF/HTML export) into an EPUB",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  %(prog)s book.epub book.html
-  %(prog)s mybook.epub mybook.html -o mybook_annotations.json
+  %(prog)s book.epub book-annotations.pdf        -> book-annotated.epub
+  %(prog)s book.epub notes.pdf -o book.json      (also write Foliate JSON)
         """
     )
     parser.add_argument("epub", help="Input EPUB file")
-    parser.add_argument("html", help="Kindle notebook HTML file")
+    parser.add_argument("html", metavar="annotations", help="Kindle annotations export (.pdf or .html)")
     parser.add_argument(
         "-o", "--output",
-        help="Output JSON file (default: <epub_name>_annotations.json)"
+        help="Optional output Foliate JSON file (not written by default)"
     )
     parser.add_argument(
         "-e", "--epub-output",
-        help="Output highlighted EPUB file (default: <epub_name>_highlighted.epub)"
+        help="Output EPUB file (default: <epub_name>-annotated.epub)"
     )
     
     args = parser.parse_args()
     
-    # Generate default output filenames based on input EPUB name
+    # Generate default output filename based on input EPUB name
     epub_base = os.path.splitext(args.epub)[0]
-    output_json = args.output or f"{epub_base}_annotations.json"
-    output_epub = args.epub_output or f"{epub_base}_highlighted.epub"
+    output_json = args.output
+    output_epub = args.epub_output or f"{epub_base}-annotated.epub"
     
     # Check input files exist
     if not os.path.exists(args.epub):
         print(f"Error: EPUB file not found: {args.epub}")
         return 1
     if not os.path.exists(args.html):
-        print(f"Error: HTML file not found: {args.html}")
+        print(f"Error: annotations file not found: {args.html}")
         return 1
     
     print(f"Reading highlights from: {args.html}")
-    highlights = extract_highlights(args.html)
+    if args.html.lower().endswith(".pdf"):
+        highlights = extract_highlights_pdf(args.html)
+    else:
+        highlights = extract_highlights(args.html)
     
     print(f"Reading EPUB: {args.epub}")
     book = epub.read_epub(args.epub)
@@ -511,9 +585,10 @@ Examples:
         "annotations": annotations,
     }
 
-    print(f"Writing annotations to: {output_json}")
-    with open(output_json, "w", encoding="utf-8") as f:
-        json.dump(foliate_payload, f, indent=2, ensure_ascii=False)
+    if output_json:
+        print(f"Writing annotations to: {output_json}")
+        with open(output_json, "w", encoding="utf-8") as f:
+            json.dump(foliate_payload, f, indent=2, ensure_ascii=False)
 
     print(f"Annotations generated: {len(annotations)}")
 
@@ -523,7 +598,6 @@ Examples:
     # preserve the original structure, TOC, and formatting.
     print(f"Creating highlighted EPUB: {output_epub}")
     try:
-        import shutil
         import zipfile
         
         # Copy original EPUB
@@ -692,14 +766,12 @@ Examples:
             for txt in not_inserted:
                 print(f"  - {txt[:80]}..." if len(txt) > 80 else f"  - {txt}")
         
-        print(f"\nSuccess! Created:")
-        print(f"  - {output_json} (import into Foliate)")
-        print(f"  - {output_epub} (open directly in Foliate with visible highlights)")
-    except Exception as exc:  # best-effort; don't block JSON output
+        print(f"\nSuccess! Created: {output_epub}")
+    except Exception as exc:
         import traceback
-        print(f"Warning: Inline EPUB generation failed: {exc}")
+        print(f"Error: annotated EPUB generation failed: {exc}")
         traceback.print_exc()
-        print(f"\nCreated: {output_json}")
+        return 1
     
     return 0
 
